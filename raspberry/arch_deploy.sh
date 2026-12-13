@@ -116,10 +116,12 @@ kill_processes()
 unmount_partitions()
 {
 	print_color "Unmounting partitions..." "blue"
+	sync
 	partitions=$(lsblk -ln -o NAME $DEVICE | grep -v "^$(basename $DEVICE)$" | awk '{print "/dev/"$1}')
 	for partition in $partitions; do
-		sudo umount -l $partition > /dev/null 2>&1
+		sudo umount "$partition" > /dev/null 2>&1 || sudo umount -l "$partition" > /dev/null 2>&1
 	done
+	sync
 	# Check if they are actually unmounted
 	mount_points=$(lsblk -n -o MOUNTPOINT $DEVICE | grep -v "^$")
 	if [ "$mount_points" ]; then
