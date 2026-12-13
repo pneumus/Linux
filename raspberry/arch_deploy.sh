@@ -234,7 +234,7 @@ post_install_script()
 print_color "Deploying Post Install Script..." "blue"
 local root_partition='/mnt/root'
 
-# Heredoc which contains the post install script
+# Heredoc which contains the Post Install Script
 cat << 'EOF' > $root_partition/root/post_install.sh
 #!/bin/bash
 
@@ -244,7 +244,7 @@ loadkeys hu
 # Starting Wifi TUI
 wifi-menu
 
-# Generating Keys for Pacmanf
+# Generating Keys for Pacman
 pacman-key --init
 pacman-key --populate archlinuxarm
 
@@ -256,7 +256,7 @@ pacman -S --noconfirm sudo
 usermod -aG wheel alarm
 echo "%wheel ALL=(ALL:ALL) ALL" | tee -a /etc/sudoers
 
-# Setting up SSH Connectioná
+# Setting up SSH Connection
 pacman -S --noconfirm openssh
 systemctl enable sshd
 
