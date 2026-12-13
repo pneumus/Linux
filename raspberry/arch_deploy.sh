@@ -7,10 +7,11 @@
 ###	Contact: gal.mateo@protonmail.com										####
 ###															####
 ###	Usage Sample:													####
-###	sudo sh arch_deploy.sh sdc											####
+###	sudo bash arch_deploy.sh sdc											####
 ###															####
 ############################################################################################################################
 														
+BAR_WIDTH=85
 
 check_packages() 
 {
@@ -92,14 +93,24 @@ swap_off()
 kill_processes()
 {
 	print_color "Killing processes..." "blue"
-	sudo lsof -- ${DEVICE}* 2>/dev/null | awk 'NR>1 {print $2}' | xargs -r sudo kill -9 >/dev/null 2>&1
-	sleep 1 # Wait a sec to let processes to be dead
-	# Check if processes are actually killed
-	LSOF_OUTPUT=$(lsof $DEVICE 2>/dev/null | awk 'NR>1')
-	if [ -n	 "$LSOF_OUTPUT" ]; then
-		print_color "Error: Could not kill all processes using $DEVICE" "red"
-		exit 1
-	fi
+	local max_attempts=3
+
+	for ((attempt=1; attempt<=max_attempts; attempt++)); do
+		sudo lsof -- ${DEVICE}* 2>/dev/null | awk 'NR>1 {print $2}' | xargs -r sudo kill -9 >/dev/null 2>&1
+		sleep 1 # Wait a sec to let processes die
+
+		LSOF_OUTPUT=$(sudo lsof -- ${DEVICE}* 2>/dev/null | awk 'NR>1')
+		if [ -z "$LSOF_OUTPUT" ]; then
+			return 0
+		fi
+
+		if [ "$attempt" -lt "$max_attempts" ]; then
+			print_color "Processes still active on $DEVICE (attempt $attempt/$max_attempts), retrying..." "yellow"
+		fi
+	done
+
+	print_color "Error: Could not kill all processes using $DEVICE after $max_attempts attempts" "red"
+	exit 1
 }
 
 unmount_partitions()
@@ -142,8 +153,8 @@ partitioning()
 format_partitions()
 {
 	print_color "Formatting Partitions..." "blue"
-	sudo mkfs.vfat -F32 ${DEVICE}1 > /dev/null 2>&1
-	sudo mkfs.ext4 -F ${DEVICE}2 > /dev/null 2>&1
+	sudo mkfs.vfat -F32 "${PART_PREFIX}1" > /dev/null 2>&1
+	sudo mkfs.ext4 -F "${PART_PREFIX}2" > /dev/null 2>&1
 }
 
 mount_partitions()
@@ -155,8 +166,8 @@ mount_partitions()
 		sudo mkdir -p "$path"
 	done
 	print_color "Mounting Partitions..." "blue"
-	sudo mount -t vfat ${DEVICE}1 $boot
-	sudo mount ${DEVICE}2 $root
+	sudo mount -t vfat "${PART_PREFIX}1" $boot
+	sudo mount "${PART_PREFIX}2" $root
 }
 
 prep_device()
@@ -175,7 +186,6 @@ prep_device()
 
 download_image()
 {
-
 	local url='http://os.archlinuxarm.org/os/ArchLinuxARM-rpi-aarch64-latest.tar.gz'
 	local filename=$(basename "$url")
 
@@ -183,7 +193,7 @@ download_image()
 		print_color "File already exists. Skipping download." "blue"
 	else
 		print_color "Downloading Image File..." "blue"
-		if ! wget -q --show-progress -O "$filename" "$url"; then
+		if ! COLUMNS=$BAR_WIDTH wget -q --show-progress --progress=bar:force -O "$filename" "$url"; then
 			print_color "Error: Download failed. Deleting incomplete file..." "red"
 			rm -f "$filename"
 		fi
@@ -195,7 +205,7 @@ extract_image()
 	print_color "Extracting Image..." "blue"
 	local root_partition="/mnt/root"
 	local boot_partition="/mnt/boot"
-	sudo sh -c "pv ArchLinuxARM-rpi-aarch64-latest.tar.gz | bsdtar -xzf - -C $root_partition"
+	sudo bash -c "pv -w $BAR_WIDTH ArchLinuxARM-rpi-aarch64-latest.tar.gz | bsdtar -xzf - -C $root_partition"
 	print_color "Syncing content..." "blue"
 	sync
 	print_color "Copying boot Partition..." "blue"
@@ -206,10 +216,12 @@ patch_boot()
 {
 	print_color "Patching the Boot Config Files..." "blue"
 	local boot_partition="/mnt/boot"
-	cd $boot_partition
-	sudo sed -i 's/booti ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdt_addr_r};/booti ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdt_addr};/' boot.txt
-	sudo sed -i 's/booti ${kernel_addr_r} - ${fdt_addr_r};/booti ${kernel_addr_r} - ${fdt_addr};/' boot.txt
-	sudo ./mkscr > /dev/null
+	(
+		cd "$boot_partition" || exit 1
+		sed -i 's/booti ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdt_addr_r};/booti ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdt_addr};/' boot.txt
+		sed -i 's/booti ${kernel_addr_r} - ${fdt_addr_r};/booti ${kernel_addr_r} - ${fdt_addr};/' boot.txt
+		./mkscr > /dev/null
+	)
 }
 
 post_install_script()
@@ -256,35 +268,49 @@ systemctl enable ntpd.service
 timedatectl set-ntp true
 hostnamectl set-hostname alarm
 
-# Patching Video Driver	
-# pacman -Rdd --noconfirm linux-firmware
-# pacman -R --noconfirm linux-firmware-nvidia
-# pacman -R --noconfirm xf86-video-vesa
-# MESA Drivers
-# pacman -S --noconfirm mesa mesa-utils mesa-demos 
-# Vulkan Tools
-# pacman -S --noconfirm vulkan-broadcom vulkan-mesa-layers vulkan-tools vulkan-headers
-# pacman -S --noconfirm linux-firmware
-# Installing Basic Packages
-# pacman -S --noconfirm --disable-sandbox usbutils pciutils wget git base-devel cmake
+# Remove conflicting mainline kernel & U-Boot packages individually (no prompts)
+for pkg in linux-aarch64 linux-aarch64-headers uboot-raspberrypi; do
+    if pacman -Q "$pkg" &>/dev/null; then
+        pacman -Rdd --noconfirm "$pkg"
+    fi
+done
 
-# Setting Up Network-Manager
-# pacman -S --noconfirm networkmanager network-manager-applet wpa_supplicant
-# systemctl enable --now NetworkManager
+# Deploy Raspberry Pi kernel & bootloader cleanly
+yes | pacman -S --noconfirm --overwrite '/boot/*' linux-rpi linux-rpi-headers raspberrypi-bootloader
+rm -f /boot/*.pacsave
+usermod -aG video,render alarm
 
-# Setting up Audio
-# pacman -S --noconfirm pipewire pipewire-pulse pipewire-jack wireplumber
-# systemctl --user enable --now pipewire.service
-# systemctl --user enable --now pipewire.socket
-# systemctl --user enable --now wireplumber.service
+# Extending the Video Memory 
+sed -i 's/^dtoverlay=vc4-kms-v3d$/dtoverlay=vc4-kms-v3d,cma-512/' /boot/config.txt
 
-# Graphical Environment
-# pacman -S --noconfirm lxqt xfce4-terminal pcmanfm-qt
-# pacman -S --noconfirm labwc xorg-xwayland ly firefox
-# pacman -S --noconfirm lxqt-wayland-session
-# systemctl enable ly
+# Deploy Display Manager & Minimal XFCE Desktop
+pacman -S --noconfirm ly xfce4 xorg-server xorg-xinit pipewire wireplumber mesa vulkan-broadcom vulkan-mesa-layers
+
+# Optional: Disable xfwm4 compositing for the 'alarm' user (works cleanly without X11/D-Bus)
+mkdir -p /home/alarm/.config/xfce4/xfconf/xfce-perchannel-xml
+cat << 'XFCE_EOF' > /home/alarm/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <property name="use_compositing" type="bool" value="false"/>
+  </property>
+</channel>
+XFCE_EOF
+chown -R alarm:alarm /home/alarm/.config
+
+systemctl enable ly@tty2.service
+systemctl disable getty@tty2.service
+
+# Deploy Network Manager Applet for XFCE
+sudo pacman -S --noconfirm networkmanager network-manager-applet
+
+# Disable netctl and enable Network Manager
+sudo systemctl stop netctl@*.service 2>/dev/null || true
+sudo systemctl disable netctl@*.service 2>/dev/null || true
+sudo systemctl enable NetworkManager.service
 
 reboot
+
 EOF
 	
 	chmod +x $root_partition/root/post_install.sh
@@ -330,24 +356,42 @@ print_color()
 
 print_title()
 {
-	print_color "###################################################################################" "green"
-	print_color "### Welcome to the Arch Linux Deploy Script for Raspberry Pi 4 / 4B / 5!\t###" "green"
-	print_color "### Usage Sample: sudo sh $0 sda\t\t\t\t\t###" "green"	
-	print_color "### Author: Máté Gál\t\tContact: gal.mateo@protonmail.com\t\t###" "green"
-	print_color "###################################################################################\n" "green"
+	print_color "#####################################################################################" "green"
+	print_color "##  Welcome to the Arch Linux Deploy Script for Raspberry Pi 4 / 4B / 5!\t###" "green"
+	print_color "##  Usage Sample: sudo bash $0 sda\t\t\t\t\t###" "green"	
+	print_color "##  Author: Máté Gál\t\tContact: gal.mateo@protonmail.com\t\t###" "green"
+	print_color "#####################################################################################\n" "green"
 }
 
 ############################################################################################################################
 
 main()
 {
+	if [[ "$EUID" -ne 0 ]]; then
+		print_color "Error: Please run this script with sudo." "red"
+		exit 1
+	fi
+
+	if [[ -z "$1" ]]; then
+		print_color "Error: No target device specified." "red"
+		print_color "Usage Sample: sudo bash $0 sdc" "blue"
+		exit 1
+	fi
+
+	DEVICE="/dev/${1#/dev/}"
+
+	if [[ "$DEVICE" =~ (mmcblk|nvme)[0-9]+$ ]]; then
+		PART_PREFIX="${DEVICE}p"
+	else
+		PART_PREFIX="${DEVICE}"
+	fi
+
 	clear
 	print_title
 	check_packages
-	DEVICE=/dev/$1
-	prep_device $DEVICE
-	deploy_arch $DEVICE
-	print_color "\nDone. \n(1) Remove media!\n(2) Insert media to RPi!\n(3) Login user: root / pass: root\n(4) Execute: sh post_install.sh" "green"
+	prep_device "$DEVICE"
+	deploy_arch "$DEVICE"
+	print_color "\nDone. \n(1) Remove media!\n(2) Insert media to RPi!\n(3) Login user: root / pass: root\n(4) Execute: bash post_install.sh" "green"
 }
 
-main $1
+main "$1"
