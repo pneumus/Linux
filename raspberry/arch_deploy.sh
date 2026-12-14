@@ -10,7 +10,7 @@
 ###	sudo bash arch_deploy.sh sdc											####
 ###															####
 ############################################################################################################################
-														
+
 BAR_WIDTH=85
 
 check_packages() 
@@ -198,6 +198,7 @@ download_image()
 		if ! COLUMNS=$BAR_WIDTH wget -q --show-progress --progress=bar:force -O "$filename" "$url"; then
 			print_color "Error: Download failed. Deleting incomplete file..." "red"
 			rm -f "$filename"
+			exit 1
 		fi
 	fi
 }
@@ -207,7 +208,13 @@ extract_image()
 	print_color "Extracting Image..." "blue"
 	local root_partition="/mnt/root"
 	local boot_partition="/mnt/boot"
-	sudo bash -c "pv -w $BAR_WIDTH ArchLinuxARM-rpi-aarch64-latest.tar.gz | bsdtar -xzf - -C $root_partition"
+	local width="${BAR_WIDTH:-85}"
+
+	sudo bash -c "set -o pipefail; pv -w $width ArchLinuxARM-rpi-aarch64-latest.tar.gz | bsdtar -xzf - -C $root_partition" || {
+		print_color "Error: Failed to extract image!" "red"
+		exit 1
+	}
+
 	print_color "Syncing content..." "blue"
 	sync
 	print_color "Copying boot Partition..." "blue"
@@ -234,15 +241,24 @@ post_install_script()
 print_color "Deploying Post Install Script..." "blue"
 local root_partition='/mnt/root'
 
-# Heredoc which contains the Post Install Script
+# Heredoc which contains the post install script
 cat << 'EOF' > $root_partition/root/post_install.sh
 #!/bin/bash
 
 # Setting Keyboard to Hungarian
 loadkeys hu
 
-# Starting Wifi TUI
-wifi-menu
+# Starting Wifi TUI and verifying network connectivity
+if ! wifi-menu; then
+    echo "Error: Wi-Fi setup failed or was canceled. Aborting post-install."
+    exit 1
+fi
+
+echo "Verifying internet connection..."
+if ! ping -c 2 -W 5 archlinuxarm.org &>/dev/null; then
+    echo "Error: No internet connection detected after Wi-Fi setup. Aborting post-install."
+    exit 1
+fi
 
 # Generating Keys for Pacman
 pacman-key --init
@@ -261,14 +277,18 @@ pacman -S --noconfirm openssh
 systemctl enable sshd
 
 # Setting Timezone / Timesync / Keymap / Hostname
-localectl set-locale LANG=en_US.UTF-8
-localectl set-keymap hu
+echo "LANG=en_US.UTF-8" > /etc/locale.conf
+echo "KEYMAP=hu" > /etc/vconsole.conf
+sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
 locale-gen
-timedatectl set-timezone Europe/Zurich
-pacman -S --noconfirm ntp
-systemctl enable ntpd.service
-timedatectl set-ntp true
 hostnamectl set-hostname alarm
+timedatectl set-timezone Europe/Zurich
+
+# Configure chrony NTP client (works natively with NetworkManager without systemd-networkd)
+systemctl disable systemd-timesyncd.service ntpd.service 2>/dev/null || true
+pacman -S --noconfirm chrony
+sed -i 's/^pool .*/pool 0.ch.pool.ntp.org iburst/' /etc/chrony.conf
+systemctl enable chronyd.service
 
 # Remove conflicting mainline kernel & U-Boot packages individually (no prompts)
 for pkg in linux-aarch64 linux-aarch64-headers uboot-raspberrypi; do
@@ -285,31 +305,52 @@ usermod -aG video,render alarm
 # Extending the Video Memory 
 sed -i 's/^dtoverlay=vc4-kms-v3d$/dtoverlay=vc4-kms-v3d,cma-512/' /boot/config.txt
 
-# Deploy Display Manager & Minimal XFCE Desktop
-pacman -S --noconfirm ly xfce4 xorg-server xorg-xinit pipewire wireplumber mesa vulkan-broadcom vulkan-mesa-layers
+# Deploy Display Manager, Minimal XFCE Desktop, NetworkManager & Utilities
+pacman -S --needed --noconfirm ly xfce4 xorg-server xorg-xinit pipewire wireplumber mesa mesa-utils vulkan-broadcom vulkan-mesa-layers networkmanager network-manager-applet wget firefox git usbutils dosfstools archlinux-wallpaper
 
-# Optional: Disable xfwm4 compositing for the 'alarm' user (works cleanly without X11/D-Bus)
+# Route Xorg primary GPU output to vc4 so Mesa/V3D GLX initializes cleanly
+mkdir -p /etc/X11/xorg.conf.d
+cat << 'XORG_EOF' > /etc/X11/xorg.conf.d/99-vc4.conf
+Section "OutputClass"
+    Identifier "vc4"
+    MatchDriver "vc4"
+    Driver "modesetting"
+    Option "PrimaryGPU" "true"
+EndSection
+XORG_EOF
+
+# Prevent xfwm4 from crashing on GLX_EXT_texture_from_pixmap during first session init
 mkdir -p /home/alarm/.config/xfce4/xfconf/xfce-perchannel-xml
 cat << 'XFCE_EOF' > /home/alarm/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfwm4" version="1.0">
   <property name="general" type="empty">
     <property name="use_compositing" type="bool" value="false"/>
+    <property name="vblank_mode" type="string" value="xpresent"/>
   </property>
 </channel>
 XFCE_EOF
 chown -R alarm:alarm /home/alarm/.config
 
+# Set Hungarian keyboard layout for Xorg / XFCE
+cat << 'KBD_EOF' > /etc/X11/xorg.conf.d/00-keyboard.conf
+Section "InputClass"
+    Identifier "system-keyboard"
+    MatchIsKeyboard "on"
+    Option "XkbLayout" "hu"
+EndSection
+KBD_EOF
+
 systemctl enable ly@tty2.service
 systemctl disable getty@tty2.service
 
-# Deploy Network Manager Applet for XFCE
-sudo pacman -S --noconfirm networkmanager network-manager-applet
-
 # Disable netctl and enable Network Manager
-sudo systemctl stop netctl@*.service 2>/dev/null || true
-sudo systemctl disable netctl@*.service 2>/dev/null || true
-sudo systemctl enable NetworkManager.service
+systemctl disable netctl@*.service 2>/dev/null || true
+systemctl enable NetworkManager.service
+
+# Clean /boot FAT32 dirty bit before final reboot
+sync
+umount /boot && fsck.fat -a /dev/mmcblk0p1 && mount /boot
 
 reboot
 
@@ -356,13 +397,41 @@ print_color()
 	fi
 }
 
+print_box()
+{
+	local color="$1"
+	shift
+	local lines=("$@")
+	local min_width="${BAR_WIDTH:-85}"
+	local max_len=0
+
+	for line in "${lines[@]}"; do
+		(( ${#line} > max_len )) && max_len=${#line}
+	done
+
+	local width=$(( max_len + 8 ))
+	(( width < min_width )) && width=$min_width
+	local inner=$(( width - 8 ))
+
+	local border
+	printf -v border '%*s' "$width" ''
+	border=${border// /#}
+
+	print_color "$border" "$color"
+	for line in "${lines[@]}"; do
+		local pad=$(( inner - ${#line} ))
+		print_color "### ${line}$(printf '%*s' "$pad" '') ###" "$color"
+	done
+	print_color "$border" "$color"
+}
+
 print_title()
 {
-	print_color "#####################################################################################" "green"
-	print_color "##  Welcome to the Arch Linux Deploy Script for Raspberry Pi 4 / 4B / 5!\t###" "green"
-	print_color "##  Usage Sample: sudo bash $0 sda\t\t\t\t\t###" "green"	
-	print_color "##  Author: Máté Gál\t\tContact: gal.mateo@protonmail.com\t\t###" "green"
-	print_color "#####################################################################################\n" "green"
+	print_box "green" \
+		"Welcome to the Arch Linux Deploy Script for Raspberry Pi 4 / 4B / 5!" \
+		"Usage Sample: sudo bash $0 sda" \
+		"Author: Máté Gál          Contact: gal.mateo@protonmail.com"
+	echo
 }
 
 ############################################################################################################################
