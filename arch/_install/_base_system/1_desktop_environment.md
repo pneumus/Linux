@@ -27,7 +27,7 @@ Add Hotkey for Screenshot
 
 Network Optimization
 
-    [Script](https://github.com/pneumus/Linux/blob/master/arch/_install/_base_system/optimize_wifi.sh)
+[Script](https://github.com/pneumus/Linux/blob/master/arch/_install/_base_system/optimize_wifi.sh)
 
 Install and Configure Uncomplicated Firewall
 
