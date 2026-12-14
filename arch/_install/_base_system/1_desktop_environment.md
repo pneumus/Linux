@@ -27,14 +27,7 @@ Add Hotkey for Screenshot
 
 Network Optimization
 
-    # Lower Wifi MTU
-    sudo ip link set dev wlan0 mtu 1452
-
-    # Wifi Power Save OFF
-    sudo iw dev wlan0 set power_save off
-
-    # Disable IPv6
-    sudo sysctl -w net.ipv6.conf.wlan0.disable_ipv6=1
+    [Script](https://github.com/pneumus/Linux/blob/master/arch/_install/_base_system/optimize_wifi.sh)
 
 Install and Configure Uncomplicated Firewall
 
